@@ -10,8 +10,10 @@
 //! Isochronous endpoints run without a task in the loop:
 //! - OUT: a ring of [`ISO_OUT_SLOTS`] packet buffers. The interrupt points the endpoint's
 //!   DMA at the next free slot after each packet; `read` drains the ring, or
-//!   [`iso_out_take`] in place. A full ring drops the newest packet, and zero-length
-//!   packets are not delivered (arrivals are detected by a marker in the slot). A packet's
+//!   [`iso_out_take`] in place. A full ring drops the newest packet. Arrivals are detected
+//!   by a marker the slot is filled with, so zero-length packets are not delivered, nor are
+//!   packets that leave it looking empty: their first 8 bytes, or all of them if shorter, equal
+//!   the start of the marker written twice (`C3 A5 3C 5A C3 A5 3C 5A`). A packet's
 //!   length comes from the marker, and from `RX_LEN` where the marker can't tell (the
 //!   packet's last bytes equal to its own). `RX_LEN` holds a length only until the interrupt
 //!   releases its flag or the next IN transaction ends: an interrupt later than that leaves
@@ -459,11 +461,11 @@ fn toggled(r: crate::pac::usbhs::Usb, d: crate::pac::usbhs::Usbd, ep: usize, dir
     true
 }
 
-/// Isochronous OUT arrivals, by the slot's first word: the endpoint's slot gets `ISO_OUT_MARK`
-/// when it's armed, so a packet in it shows whatever INT_ST shows -- with the flag one bit, a
-/// late entry may stand for an OUT and show the transaction after it. (a packet that starts
-/// with the mark is lost; zero-length ones aren't seen.) `rx`: RX_LEN as the entry read it,
-/// and the endpoints (a bit each) whose packet it may be. Interrupt only.
+/// Isochronous OUT arrivals, by the slot's marks (`iso_out_empty`): the endpoint's slot is
+/// marked when it's armed, so a packet in it shows whatever INT_ST shows -- with the flag one
+/// bit, a late entry may stand for an OUT and show the transaction after it, and an OUT taken
+/// by a busy entry may raise an entry of its own after the slot moved on. `rx`: RX_LEN as the
+/// entry read it, and the endpoints (a bit each) whose packet it may be. Interrupt only.
 fn iso_out_check(r: crate::pac::usbhs::Usb, d: crate::pac::usbhs::Usbd, entry: Option<(usize, u16)>, rx: (u16, u16)) {
     // a disabled endpoint's slot still holds its last packet: it is not an arrival
     let mut eps = out_enabled(d, ISO_OUT_EPS.load(Ordering::Relaxed));
@@ -472,11 +474,10 @@ fn iso_out_check(r: crate::pac::usbhs::Usb, d: crate::pac::usbhs::Usbd, entry: O
         eps &= eps - 1;
         let s = &OUT_STATE[ep];
         let slot = s.armed_slot.load(Ordering::Relaxed);
-        // SAFETY: the armed slot, a buffer of this endpoint
-        if unsafe { core::ptr::read_volatile(slot as *const u32) } == ISO_OUT_MARK {
+        let max = s.max_len.load(Ordering::Relaxed) as usize;
+        if iso_out_empty(slot, max) {
             continue;
         }
-        let max = s.max_len.load(Ordering::Relaxed) as usize;
         let len = match entry {
             // RX_LEN as this packet's entry read it (releasing the flag clears it); 0 with a
             // packet in the slot: a zero-length one came after it, the slot shows this one
@@ -511,6 +512,19 @@ fn iso_out_check(r: crate::pac::usbhs::Usb, d: crate::pac::usbhs::Usbd, entry: O
         }
         iso_out_arm(d, ep, s.slot_addr(head), dirty.min(max));
         s.waker.wake();
+    }
+}
+
+/// Whether armed isochronous OUT slot `slot` (packets up to `max` bytes) still holds no packet:
+/// arming marks its first two words (`iso_out_arm`), and a packet changes the first, or the
+/// second if it starts with the mark itself. Not told apart: a packet whose first 8 bytes, or all
+/// of them if shorter, equal the start of two marks in a row.
+fn iso_out_empty(slot: u32, max: usize) -> bool {
+    let words = slot as *const u32;
+    // SAFETY: a slot of this endpoint, word aligned, 8 bytes at least
+    unsafe {
+        core::ptr::read_volatile(words) == ISO_OUT_MARK
+            && (max <= 4 || core::ptr::read_volatile(words.add(1)) == ISO_OUT_MARK)
     }
 }
 
@@ -551,14 +565,14 @@ fn marked_len(slot: u32, max: usize, hint: u16) -> usize {
     }
 }
 
-/// Point isochronous OUT endpoint `ep` at the slot at `addr`, marked empty: its bytes up to
-/// `dirty` (what its last packet covered) are marked again, all of them, as the next packet
-/// may be shorter than any before -- past `dirty` they still are.
+/// Point isochronous OUT endpoint `ep` at the slot at `addr`, marked empty: its first two words,
+/// which tell an arrival (`iso_out_empty`), and its bytes up to `dirty` (what its last packet
+/// covered) are marked again, all of them, as the next packet may be shorter than any before --
+/// past `dirty` they still are, unless a longer packet was overwritten there before its entry.
 fn iso_out_arm(d: crate::pac::usbhs::Usbd, ep: usize, addr: u32, dirty: usize) {
     let words = addr as *mut u32;
-    // SAFETY: a slot of this endpoint, not the reader's, word aligned
-    unsafe { core::ptr::write_volatile(words, ISO_OUT_MARK) };
-    for i in 1..dirty.div_ceil(4) {
+    // SAFETY: a slot of this endpoint, not the reader's, word aligned, 8 bytes at least
+    for i in 0..dirty.div_ceil(4).max(2) {
         unsafe { core::ptr::write_volatile(words.add(i), ISO_OUT_MARK) };
     }
     OUT_STATE[ep].armed_slot.store(addr, Ordering::Relaxed);
