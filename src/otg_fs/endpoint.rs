@@ -7,8 +7,9 @@ use futures::future::poll_fn;
 
 use super::regs::{self, EpRxResponse, EpTxResponse};
 use super::{
-    ack_stale_end, bus_rst_pending, ep_buf_addr, ep_is_bidir, is_endpoint_stalled, set_endpoint_stalled, setup_pending,
-    take_setup, Instance, EP0_WAKER, EP_MAX_PACKET_SIZE, IN_STATE, OUT_STATE,
+    ack_stale_end, bus_rst_pending, ep_buf_addr, ep_is_bidir, is_endpoint_stalled, iso_in_free_addr, iso_in_has_room,
+    iso_in_publish, set_endpoint_stalled, setup_pending, take_setup, Instance, EP0_WAKER, EP_MAX_PACKET_SIZE, IN_STATE,
+    OUT_STATE,
 };
 use crate::usb::{Dir, EndpointDataBuffer, In, Out};
 
@@ -42,9 +43,9 @@ unsafe fn dma_write_volatile(base: usize, buf: &[u8]) {
     fence(Ordering::Release);
 }
 
-/// Disarms EP0 when a control stage ends early (new SETUP, bus reset). Endpoints 1 to 7 have no
-/// such guard: a cancelled `read` or `write` leaves its packet armed, and the next transfer of
-/// that direction takes it over.
+/// Disarms EP0 when a control stage ends early (new SETUP, bus reset). Bulk and interrupt endpoints
+/// 1 to 7 have no such guard: a cancelled `read` or `write` leaves its packet armed, and the next
+/// transfer of that direction takes it over. A cancelled isochronous `write` has queued nothing.
 struct TxDropGuard<T: Instance> {
     ep: usize,
     completed: bool,
@@ -158,6 +159,51 @@ impl<'d, T: Instance, D: Dir, const SIZE: usize> embassy_usb_driver::Endpoint fo
     }
 }
 
+impl<'d, T: Instance, const SIZE: usize> Endpoint<'d, T, In, SIZE> {
+    /// Isochronous: queue the packet, waiting only for a free slot (see the module docs). `base` is
+    /// the endpoint's buffer address, read before the wait.
+    async fn write_iso(&mut self, buf: &[u8], base: usize) -> Result<(), EndpointError> {
+        let ep = self.info.addr.index();
+        let st = &IN_STATE[ep];
+        let started = critical_section::with(|_| {
+            if !self.is_enabled() || bus_rst_pending() {
+                return false;
+            }
+            st.invalidated.store(false, Ordering::Relaxed);
+            true
+        });
+        if !started {
+            return Err(EndpointError::Disabled);
+        }
+
+        let slot = poll_fn(|ctx| {
+            st.waker.register(ctx.waker());
+            critical_section::with(|_| {
+                if st.invalidated.load(Ordering::Relaxed) || !self.is_enabled() || bus_rst_pending() {
+                    Poll::Ready(Err(EndpointError::Disabled))
+                } else if iso_in_has_room(ep) {
+                    Poll::Ready(Ok(iso_in_free_addr(ep, base)))
+                } else {
+                    Poll::Pending
+                }
+            })
+        })
+        .await?;
+
+        // Only this writer moves the free slot, and the interrupt never reads it. A reconfiguration
+        // meanwhile empties the queue: nothing reads this slot until a packet is queued again.
+        unsafe { dma_write_volatile(slot, buf) };
+
+        critical_section::with(|_| {
+            if st.invalidated.load(Ordering::Relaxed) || !self.is_enabled() || bus_rst_pending() {
+                return Err(EndpointError::Disabled);
+            }
+            iso_in_publish(ep, buf.len() as u8);
+            Ok(())
+        })
+    }
+}
+
 impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endpoint<'d, T, In, SIZE> {
     async fn write(&mut self, buf: &[u8]) -> Result<(), EndpointError> {
         let ep = self.info.addr.index();
@@ -170,6 +216,9 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
         let base = ep_buf_addr(ep);
         if base == 0 {
             return Err(EndpointError::Disabled);
+        }
+        if self.info.ep_type == EndpointType::Isochronous {
+            return self.write_iso(buf, base).await;
         }
         let st = &IN_STATE[ep];
 

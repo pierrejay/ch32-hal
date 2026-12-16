@@ -20,6 +20,14 @@ pub(crate) use crate::pac::usbfs::vals::{EpRxResponse, EpTxResponse, UsbToken};
 #[cfg(usbfs_h4)]
 pub(crate) use crate::pac::usbfs::UsbfsDevice as Regs;
 
+/// IN response `0b01`: send the packet and expect no handshake, for isochronous endpoints
+/// (CH32FV2x_V3xRM §23.2.2.8). The CH32X035 manual names the value "NYET" (§18.2.2.11); its SDK
+/// header describes it as the V2x/V3x manual does (`USBFS_UEP_T_RES_NONE`).
+#[cfg(any(otg_v2, usb_v2fs, usbfs_h4))]
+pub(crate) const TX_RES_ISO: EpTxResponse = EpTxResponse::NONE;
+#[cfg(usb_x0fs)]
+pub(crate) const TX_RES_ISO: EpTxResponse = EpTxResponse::NYET;
+
 /// Interrupt-flag snapshot (`INT_FG`).
 #[derive(Copy, Clone)]
 pub(crate) struct IntFg {

@@ -10,7 +10,8 @@
 //!
 //! Non-control endpoint numbers `1..=7` (except `EP4` on CH32X035, which shares
 //! `EP0`'s DMA buffer in hardware) can be allocated in both `IN` and `OUT`
-//! directions simultaneously (for example `0x81` and `0x01`).
+//! directions simultaneously (for example `0x81` and `0x01`), except the number
+//! of an isochronous `IN` endpoint (see below).
 //!
 //! Each endpoint number has a single `UEPn_DMA` base register. With
 //! `UEPn_BUF_MOD = 0`, hardware places `OUT` data at `[UEPn_DMA .. +64)` and,
@@ -21,7 +22,25 @@
 //! and bidirectional endpoint pairs reserve 128 contiguous bytes regardless of
 //! the order in which `alloc_endpoint_in` and `alloc_endpoint_out` were called.
 //! Budget 64 bytes per allocated endpoint plus 64 bytes for `EP0` (for example,
-//! one `EndpointDataBuffer64` per allocated endpoint plus one for `EP0`).
+//! one `EndpointDataBuffer64` per allocated endpoint plus one for `EP0`), and 128
+//! bytes for an isochronous `IN` endpoint.
+//!
+//! ## Isochronous IN endpoints
+//!
+//! An isochronous `IN` endpoint queues up to two packets of at most 64 bytes, each
+//! in its own 64-byte buffer. `write` copies its packet into a free buffer and
+//! returns; it waits only while both are queued. After every `IN` transaction on
+//! the endpoint the interrupt points the endpoint at the next queued packet, or
+//! sends a zero-length packet when none is queued: the host gets a `DATA0` packet
+//! in every frame it polls, and no handshake (USB 2.0, 8.5.5). A packet queued
+//! while the queue is empty goes out one frame later: loaded at once, it could not
+//! be told apart from the zero-length packet going out at that moment.
+//!
+//! The endpoint moves its DMA address from buffer to buffer, so no `OUT` endpoint
+//! shares its number. While the interrupt of another transaction is pending, the
+//! controller answers every token with NAK (`INT_BUSY`), this endpoint's too; its
+//! packet then goes out in a later frame. Isochronous `OUT` endpoints are not
+//! supported: their allocation fails.
 //!
 //! <div class="warning">
 //! There's a lot of TODOs and panics where things are not implemented
@@ -40,6 +59,7 @@
 //! - [x] Interrupt In
 //! - [x] Bulk Out (CDC-ACM echo on the CH32V203 USBFS)
 //! - [x] Bulk In (same)
+//! - [x] Isochronous In (UAC1 microphone on the CH32X035)
 //!
 //! Other Features:
 //! - [x] Set endpoint stall (bulk, on the CH32V203 USBFS)
@@ -72,6 +92,8 @@ mod regs;
 // TODO: We technically support 16, but we only allow 8 for now (0, 1-7).
 const MAX_NR_EP: usize = 8;
 const EP_MAX_PACKET_SIZE: u16 = 64;
+/// Packets queued per isochronous IN endpoint, each in a 64-byte buffer.
+const ISO_IN_SLOTS: u8 = 2;
 
 /// Per-endpoint, per-direction completion state shared between `on_interrupt` and tasks.
 ///
@@ -199,6 +221,10 @@ pub(crate) fn set_endpoint_stalled<T: Instance>(ep_addr: EndpointAddress, stalle
     }
     let regs = T::regs();
     let dir = ep_addr.direction();
+    // Isochronous endpoints cannot halt (embassy-usb never asks them to).
+    if dir == Direction::In && ep_is_iso_in(ep) {
+        return;
+    }
     let st = match dir {
         Direction::In => &IN_STATE[ep],
         Direction::Out => &OUT_STATE[ep],
@@ -248,6 +274,103 @@ pub(crate) fn is_endpoint_stalled(ep_addr: EndpointAddress) -> bool {
         Direction::In => IN_STATE[ep].stalled.load(Ordering::Relaxed),
         Direction::Out => OUT_STATE[ep].stalled.load(Ordering::Relaxed),
     }
+}
+
+/// The packet queue of an isochronous IN endpoint: slots `[tail, head)` hold packets, slot `i`
+/// in the buffer at `EP_BUF_ADDR[ep] + (i % ISO_IN_SLOTS) * 64`.
+struct IsoInQueue {
+    head: AtomicU8,
+    tail: AtomicU8,
+    /// Slot `tail` is loaded in the endpoint; otherwise a zero-length packet is.
+    loaded: AtomicBool,
+    lens: [AtomicU8; ISO_IN_SLOTS as usize],
+}
+
+impl IsoInQueue {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const NEW: Self = Self {
+        head: AtomicU8::new(0),
+        tail: AtomicU8::new(0),
+        loaded: AtomicBool::new(false),
+        lens: [const { AtomicU8::new(0) }; ISO_IN_SLOTS as usize],
+    };
+}
+
+static ISO_IN: [IsoInQueue; MAX_NR_EP] = [IsoInQueue::NEW; MAX_NR_EP];
+/// Endpoint numbers (`1..MAX_NR_EP`) allocated as isochronous IN, a bit each.
+static ISO_IN_MASK: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn ep_is_iso_in(ep: usize) -> bool {
+    (ISO_IN_MASK.load(Ordering::Acquire) & (1 << ep)) != 0
+}
+
+fn iso_in_slot_addr(ep: usize, slot: u8) -> usize {
+    ep_buf_addr(ep) + usize::from(slot % ISO_IN_SLOTS) * usize::from(EP_MAX_PACKET_SIZE)
+}
+
+/// Point isochronous IN endpoint `ep` at packet `tail`, or at a zero-length packet if the queue is
+/// empty. Only where no IN transaction of `ep` can start: in the interrupt before it releases
+/// `UIF_TRANSFER` (the controller answers NAK meanwhile), or with the endpoint answering NAK.
+fn iso_in_load(regs: regs::Regs, ep: usize) {
+    let q = &ISO_IN[ep];
+    let tail = q.tail.load(Ordering::Relaxed);
+    if q.head.load(Ordering::Acquire) != tail {
+        regs::set_ep_dma(regs, ep, iso_in_slot_addr(ep, tail) as u32);
+        let len = q.lens[usize::from(tail % ISO_IN_SLOTS)].load(Ordering::Relaxed);
+        regs::set_ep_t_len(regs, ep, u16::from(len));
+        q.loaded.store(true, Ordering::Relaxed);
+    } else {
+        regs::set_ep_t_len(regs, ep, 0);
+        q.loaded.store(false, Ordering::Relaxed);
+    }
+}
+
+/// An IN transaction ended on isochronous endpoint `ep`: the loaded packet went out, load the next.
+/// Interrupt only, before `UIF_TRANSFER` is released.
+fn iso_in_done(regs: regs::Regs, ep: usize) {
+    let q = &ISO_IN[ep];
+    if q.loaded.load(Ordering::Relaxed) {
+        let tail = q.tail.load(Ordering::Relaxed);
+        q.tail.store(tail.wrapping_add(1), Ordering::Release);
+    }
+    iso_in_load(regs, ep);
+}
+
+/// Empty the queue of isochronous IN endpoint `ep`; if `answer`, the endpoint sends zero-length
+/// `DATA0` packets from now on. Inside a critical section, with the endpoint answering NAK.
+fn iso_in_reset(regs: regs::Regs, ep: usize, answer: bool) {
+    let q = &ISO_IN[ep];
+    q.head.store(0, Ordering::Relaxed);
+    q.tail.store(0, Ordering::Relaxed);
+    regs::set_ep_dma(regs, ep, ep_buf_addr(ep) as u32);
+    iso_in_load(regs, ep);
+    if answer {
+        regs::ep_tx_ctrl_write(regs, ep, false, regs::TX_RES_ISO);
+    }
+}
+
+/// Whether isochronous IN endpoint `ep` has a free slot. Inside a critical section.
+pub(crate) fn iso_in_has_room(ep: usize) -> bool {
+    let q = &ISO_IN[ep];
+    let head = q.head.load(Ordering::Relaxed);
+    head.wrapping_sub(q.tail.load(Ordering::Relaxed)) < ISO_IN_SLOTS
+}
+
+/// The buffer of the next free slot of isochronous IN endpoint `ep`, whose queue starts at `base`.
+/// The interrupt never reads it: it loads only queued slots. Inside a critical section, after
+/// [`iso_in_has_room`].
+pub(crate) fn iso_in_free_addr(ep: usize, base: usize) -> usize {
+    let head = ISO_IN[ep].head.load(Ordering::Relaxed);
+    base + usize::from(head % ISO_IN_SLOTS) * usize::from(EP_MAX_PACKET_SIZE)
+}
+
+/// Queue the packet of `len` bytes written to [`iso_in_free_addr`]. Inside a critical section,
+/// after [`iso_in_has_room`].
+pub(crate) fn iso_in_publish(ep: usize, len: u8) {
+    let q = &ISO_IN[ep];
+    let head = q.head.load(Ordering::Relaxed);
+    q.lens[usize::from(head % ISO_IN_SLOTS)].store(len, Ordering::Relaxed);
+    q.head.store(head.wrapping_add(1), Ordering::Release);
 }
 
 static BUS_WAKER: AtomicWaker = AtomicWaker::new();
@@ -356,8 +479,9 @@ enum AfterTransfer {
 }
 
 /// One transaction's end, in a critical section: fresh `UIF_TRANSFER`, `INT_ST` and `RX_LEN`.
-/// On endpoints 1 to 7 an end counts only while the direction is armed; otherwise its arming was
-/// cleared by `reset()` since, and the end is only acknowledged.
+/// On bulk and interrupt endpoints 1 to 7 an end counts only while the direction is armed; otherwise
+/// its arming was cleared by `reset()` since, and the end is only acknowledged. An isochronous IN end
+/// always moves its queue on.
 fn on_transfer(regs: regs::Regs) -> AfterTransfer {
     use AfterTransfer::{Nothing, Unexpected, Wake};
     if !regs::int_fg(regs).transfer {
@@ -395,6 +519,10 @@ fn on_transfer(regs: regs::Regs) -> AfterTransfer {
                 IN_STATE[0].ready.store(true, Ordering::Release);
                 regs::clear_transfer(regs);
                 Wake(&EP0_WAKER)
+            } else if ep < MAX_NR_EP && ep_is_iso_in(ep) {
+                iso_in_done(regs, ep);
+                regs::clear_transfer(regs);
+                Wake(&IN_STATE[ep].waker)
             } else if ep < MAX_NR_EP {
                 let st = &IN_STATE[ep];
                 if st.armed.load(Ordering::Relaxed) {
@@ -515,6 +643,8 @@ pub struct Driver<'d, T: Instance, const NR_EP: usize, const SIZE: usize> {
     buf_cap: usize,
     allocated_in: Bitmap<MAX_NR_EP>,
     allocated_out: Bitmap<MAX_NR_EP>,
+    /// Isochronous IN endpoint numbers (also set in `allocated_in`).
+    iso_in: Bitmap<MAX_NR_EP>,
 }
 
 impl<'d, T, const NR_EP: usize, const SIZE: usize> Driver<'d, T, NR_EP, SIZE>
@@ -587,6 +717,7 @@ where
         SETUP_PENDING.store(false, Ordering::Relaxed);
         BUS_RST_PENDING.store(false, Ordering::Relaxed);
         EP_BIDIR_MASK.store(0, Ordering::Relaxed);
+        ISO_IN_MASK.store(0, Ordering::Relaxed);
         for slot in &EP_BUF_ADDR {
             slot.store(0, Ordering::Relaxed);
         }
@@ -613,6 +744,7 @@ where
             buf_cap,
             allocated_in: reserved,
             allocated_out: reserved,
+            iso_in: Bitmap::new(),
         }
     }
 
@@ -635,9 +767,13 @@ where
     /// - Unidirectional `OUT`: 64 bytes (WCH USBFS has no hardware max-RX-length
     ///   register and appends 2 CRC16 bytes up to 64 bytes; RM §23.2.2.6 Note 1).
     /// - Unidirectional `IN`: `min(SIZE, 64)` bytes (4-byte aligned since `SIZE` is a power of two >= 8).
+    /// - Isochronous `IN` (never bidirectional): one 64-byte buffer per queued packet.
     #[inline]
-    const fn ep_slot_bytes(has_in: bool, has_out: bool) -> usize {
+    const fn ep_slot_bytes(has_in: bool, has_out: bool, iso_in: bool) -> usize {
         let ep_max = EP_MAX_PACKET_SIZE as usize;
+        if iso_in {
+            return ISO_IN_SLOTS as usize * ep_max;
+        }
         match (has_in, has_out) {
             (true, true) => 2 * ep_max,
             (false, true) => ep_max,
@@ -653,34 +789,42 @@ where
     }
 
     /// Total DMA buffer bytes required for `EP0` (64 bytes) plus all claimed endpoints.
-    fn required_buffer_bytes(allocated_in: Bitmap<MAX_NR_EP>, allocated_out: Bitmap<MAX_NR_EP>) -> usize {
+    fn required_buffer_bytes(
+        allocated_in: Bitmap<MAX_NR_EP>,
+        allocated_out: Bitmap<MAX_NR_EP>,
+        iso_in: Bitmap<MAX_NR_EP>,
+    ) -> usize {
         let mut total = usize::from(EP_MAX_PACKET_SIZE); // 64 bytes reserved for EP0
 
         for ep in 1..MAX_NR_EP {
             if Self::is_reserved_ep(ep) {
                 continue;
             }
-            total += Self::ep_slot_bytes(allocated_in.get(ep), allocated_out.get(ep));
+            total += Self::ep_slot_bytes(allocated_in.get(ep), allocated_out.get(ep), iso_in.get(ep));
         }
         total
     }
 
-    fn find_free_ep_address(&self, dir: Direction) -> Result<u8, EndpointAllocError> {
+    fn find_free_ep_address(&self, dir: Direction, iso: bool) -> Result<u8, EndpointAllocError> {
         // Endpoint 0 is reserved for the control pipe (claimed in start()).
         // `next_false_index` searches strictly *after* the given index, so
         // `next_false_index(0)` only returns non-control endpoints (>= 1),
         // matching the behavior of Embassy USB drivers.
         //
         // Prefer an endpoint number unused in both directions first; fall back
-        // to sharing an endpoint number whose `dir` half is still free.
+        // to sharing an endpoint number whose `dir` half is still free. An
+        // isochronous IN endpoint shares its number with nothing.
         let dir_allocated = match dir {
             Direction::In => self.allocated_in,
-            Direction::Out => self.allocated_out,
+            Direction::Out => self.allocated_out | self.iso_in,
         };
-        let ep = (self.allocated_in | self.allocated_out)
-            .next_false_index(0)
-            .or_else(|| dir_allocated.next_false_index(0))
-            .ok_or(EndpointAllocError)?;
+        let unused = (self.allocated_in | self.allocated_out).next_false_index(0);
+        let ep = if iso {
+            unused
+        } else {
+            unused.or_else(|| dir_allocated.next_false_index(0))
+        }
+        .ok_or(EndpointAllocError)?;
         Ok(ep as u8)
     }
 
@@ -692,8 +836,9 @@ where
         interval_ms: u8,
         dir: Direction,
     ) -> Result<Endpoint<'d, T, D, SIZE>, EndpointAllocError> {
-        // Isochronous transfers require different handshake/toggle handling not implemented here.
-        if ep_type == EndpointType::Isochronous {
+        // Isochronous OUT needs its own reception path, not implemented here.
+        let iso = ep_type == EndpointType::Isochronous;
+        if iso && dir == Direction::Out {
             return Err(EndpointAllocError);
         }
         if max_packet_size > EP_MAX_PACKET_SIZE || usize::from(max_packet_size) > SIZE {
@@ -714,9 +859,10 @@ where
                     return Err(EndpointAllocError);
                 }
 
+                // An isochronous IN endpoint shares its number with nothing.
                 let already_allocated = match dir {
-                    Direction::In => self.allocated_in.get(ep_num),
-                    Direction::Out => self.allocated_out.get(ep_num),
+                    Direction::In => self.allocated_in.get(ep_num) || (iso && self.allocated_out.get(ep_num)),
+                    Direction::Out => self.allocated_out.get(ep_num) || self.iso_in.get(ep_num),
                 };
                 if already_allocated {
                     return Err(EndpointAllocError);
@@ -725,29 +871,32 @@ where
                 addr
             }
             None => {
-                let ep_num = self.find_free_ep_address(dir)?;
+                let ep_num = self.find_free_ep_address(dir, iso)?;
                 EndpointAddress::from_parts(ep_num as usize, dir)
             }
         };
 
         let mut next_in = self.allocated_in;
         let mut next_out = self.allocated_out;
+        let mut next_iso_in = self.iso_in;
         match dir {
             Direction::In => {
                 next_in.set(addr.index(), true);
+                next_iso_in.set(addr.index(), iso);
             }
             Direction::Out => {
                 next_out.set(addr.index(), true);
             }
         }
 
-        if Self::required_buffer_bytes(next_in, next_out) > self.buf_cap {
+        if Self::required_buffer_bytes(next_in, next_out, next_iso_in) > self.buf_cap {
             error!("out of endpoint buffers");
             return Err(EndpointAllocError);
         }
 
         self.allocated_in = next_in;
         self.allocated_out = next_out;
+        self.iso_in = next_iso_in;
 
         Ok(Endpoint::new(EndpointInfo {
             addr,
@@ -830,18 +979,23 @@ impl<'d, T: Instance, const NR_EP: usize, const SIZE: usize> embassy_usb_driver:
         regs::set_ep_dma(regs, 0, ep0_addr as u32);
 
         let mut bidir_mask = 0u8;
+        let mut iso_in_mask = 0u8;
         for ep in 1..MAX_NR_EP {
             if Self::is_reserved_ep(ep) {
                 continue;
             }
             let has_in = self.allocated_in.get(ep);
             let has_out = self.allocated_out.get(ep);
-            let slot_bytes = Self::ep_slot_bytes(has_in, has_out);
+            let iso_in = self.iso_in.get(ep);
+            let slot_bytes = Self::ep_slot_bytes(has_in, has_out, iso_in);
             if slot_bytes == 0 {
                 continue;
             }
             if has_in && has_out {
                 bidir_mask |= 1 << ep;
+            }
+            if iso_in {
+                iso_in_mask |= 1 << ep;
             }
             let addr = unsafe { self.buf_base.add(offset) } as usize;
             offset += slot_bytes;
@@ -851,6 +1005,7 @@ impl<'d, T: Instance, const NR_EP: usize, const SIZE: usize> embassy_usb_driver:
         }
         assert!(offset <= self.buf_cap, "endpoint buffer pool overflow");
         EP_BIDIR_MASK.store(bidir_mask, Ordering::Release);
+        ISO_IN_MASK.store(iso_in_mask, Ordering::Release);
 
         regs::ep_rx_ctrl_write(regs, 0, false, EpRxResponse::ACK);
         regs::ep_tx_ctrl_write(regs, 0, false, EpTxResponse::NAK);
@@ -1006,6 +1161,9 @@ where
                 IN_STATE[ep].invalidated.store(true, Ordering::Relaxed);
                 regs::ep_tx_ctrl_write(regs, ep, false, EpTxResponse::NAK);
                 ack_stale_end(regs, ep, Direction::In);
+                if ep_is_iso_in(ep) {
+                    iso_in_reset(regs, ep, enabled);
+                }
                 regs::ep_set_enabled(regs, ep, Direction::In, enabled);
                 if ep_is_bidir(ep) {
                     if enabled {
