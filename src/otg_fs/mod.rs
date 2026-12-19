@@ -1035,6 +1035,8 @@ pub struct Bus<'d, T: Instance> {
 impl<'d, T: Instance> Drop for Bus<'d, T> {
     fn drop(&mut self) {
         T::Interrupt::disable();
+        // Before the buffer addresses go: their queues reset needs them.
+        self.disable_iso_in();
         let regs = T::regs();
         regs::set_pull_up(regs, false);
         regs::clear_ctrl(regs);
@@ -1045,6 +1047,20 @@ impl<'d, T: Instance> Drop for Bus<'d, T> {
 }
 
 impl<'d, T: Instance> Bus<'d, T> {
+    /// Disable every isochronous IN endpoint, as a bus reset does: its queue emptied, a waiting `write`
+    /// ends with `Disabled`, and so does every later one until the stack enables it again. Its `write`
+    /// returns once the packet is queued, so without this a detached device would accept two packets
+    /// it never sends.
+    fn disable_iso_in(&mut self) {
+        use embassy_usb_driver::Bus;
+        let mask = ISO_IN_MASK.load(Ordering::Acquire);
+        for ep in 1..MAX_NR_EP {
+            if mask & (1 << ep) != 0 {
+                self.endpoint_set_enabled(EndpointAddress::from_parts(ep, Direction::In), false);
+            }
+        }
+    }
+
     fn bus_reset(&mut self) {
         let regs = T::regs();
 
@@ -1098,6 +1114,7 @@ where
     async fn disable(&mut self) {
         // Detach from the bus, as TinyUSB's `dcd_disconnect` does on this block.
         regs::set_pull_up(T::regs(), false);
+        self.disable_iso_in();
         // embassy-usb enables the bus again only on `PowerDetected`, which `poll` fakes once.
         self.inited = false;
     }
